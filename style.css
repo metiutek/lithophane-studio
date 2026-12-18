@@ -143,3 +143,18 @@ input[type=range]:focus-visible::-webkit-slider-thumb{outline:2px solid var(--in
   .panel{border-left:none;border-top:1px solid var(--line);overflow:visible}
 }
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
+
+.seg button:focus-visible{outline:2px solid currentColor;outline-offset:-4px}
+.viewport.lit .loading{color:var(--white)}
+.empty{overflow:auto}
+@media (max-width:820px){
+  .viewport:has(.empty:not([hidden])){height:auto;min-height:52dvh;display:grid}
+  .empty{position:relative;padding:24px 20px}
+  .seg button,.vp-tools button{min-height:40px}
+  input[type=range]{height:32px}
+}
+@media (max-width:480px){
+  .top{grid-template-columns:1fr;gap:6px;padding:10px 12px;text-align:center}
+  .top .seg button{flex:1}
+  .readout{bottom:58px;left:12px}
+}

@@ -60,12 +60,18 @@ const litMat = new THREE.MeshBasicMaterial({ vertexColors: true, side: THREE.Dou
 function resize() {
   const w = host.clientWidth, h = host.clientHeight;
   if (!w || !h) return;
+  const previousAspect = camera.aspect;
   renderer.setSize(w, h);
   camera.aspect = w / h; camera.updateProjectionMatrix();
+  if (model && camera.aspect !== previousAspect) frame();
 }
 new ResizeObserver(resize).observe(host);
 resize();
-renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+renderer.setAnimationLoop(() => {
+  if (!mesh || !img || host.hidden) return;
+  controls.update();
+  renderer.render(scene, camera);
+});
 
 function frame() {
   const [sx, sy, sz] = model ? model.size : [S.width, S.width * 0.75, 3];
@@ -75,6 +81,20 @@ function frame() {
   controls.target.set(0, 0, standing ? sz / 2 : 0);
   if (standing) camera.position.set(r * 0.35, -r * 2.1, sz * 0.85);
   else camera.position.set(0, -r * 0.72, r * 1.25); // looking down at the face, slightly from the front
+  // Fit the projected bounding box even on portrait screens.
+  camera.lookAt(controls.target);
+  const inverse = camera.quaternion.clone().invert();
+  const slope = Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+  let distance = 0;
+  for (const x of [-sx / 2, sx / 2]) for (const y of [-sy / 2, sy / 2]) {
+    for (const z of [0, sz]) {
+      const v = new THREE.Vector3(x, y, z).sub(controls.target).applyQuaternion(inverse);
+      distance = Math.max(distance, v.z + 1.18 * Math.max(Math.abs(v.x) / camera.aspect, Math.abs(v.y)) / slope);
+    }
+  }
+  camera.position.sub(controls.target).setLength(distance).add(controls.target);
+  camera.far = Math.max(5000, distance * 10);
+  camera.updateProjectionMatrix();
   controls.update();
 }
 
@@ -83,7 +103,7 @@ function gridSize() {
   const long = S.res, a = img.width / img.height;
   return a >= 1
     ? [long, Math.max(2, Math.round(long / a))]
-    : [Math.max(2, Math.round(long * a)), long];
+    : [Math.max(S.shape === 'cylinder' ? 3 : 2, Math.round(long * a)), long];
 }
 
 function sample(cols, rows) {
@@ -117,11 +137,14 @@ function litColors(thick) {
   return col;
 }
 
+let lastWidth;
 function regen() {
   if (!img) return;
   $('loading').hidden = false;
   // let the spinner paint before the heavy work (setTimeout, not rAF: rAF stalls in background tabs)
-  setTimeout(() => {
+  clearTimeout(regenTimer);
+  setExport(false);
+  regenTimer = setTimeout(() => {
     const t0 = performance.now();
     try {
       const [cols, rows] = gridSize();
@@ -138,8 +161,9 @@ function regen() {
       if (mesh) { mesh.geometry.dispose(); mesh.geometry = g; }
       else { mesh = new THREE.Mesh(g, solidMat); scene.add(mesh); }
       applyView();
-      if (first) frame(); else fitGrid(model.size[0], model.size[1]);
+      if (first || lastWidth !== S.width) frame(); else fitGrid(model.size[0], model.size[1]);
 
+      lastWidth = S.width;
       const tris = model.index.length / 3;
       $('sSize').textContent = model.size.map(v => v.toFixed(v < 10 ? 1 : 0)).join(' × ') + ' mm';
       $('sTris').textContent = (tris >= 1e6 ? (tris / 1e6).toFixed(1) + ' M' : Math.round(tris / 1e3) + ' k') + ' triangles';
@@ -154,7 +178,13 @@ function regen() {
     console.debug(`[lithophane] regen ${Math.round(performance.now() - t0)} ms`);
   }, 30);
 }
-function scheduleRegen() { save(); clearTimeout(regenTimer); regenTimer = setTimeout(regen, 160); }
+function scheduleRegen() {
+  save();
+  if (!img) return;
+  setExport(false);
+  clearTimeout(regenTimer);
+  regenTimer = setTimeout(regen, 160);
+}
 
 // ---------- Views ----------
 function applyView() {
@@ -191,19 +221,33 @@ $('exPng').addEventListener('click', () => {
   // full-resolution light map (capped at 2400 px on the long side)
   const long = Math.min(2400, Math.max(img.width, img.height)), a = img.width / img.height;
   const cols = a >= 1 ? long : Math.max(2, Math.round(long * a)), rows = a >= 1 ? Math.max(2, Math.round(long / a)) : long;
-  lightCanvas(sample(cols, rows).light, cols, rows).toBlob(b => download(b, fileBase() + '-lightmap.png'), 'image/png');
+  const name = fileBase() + '-lightmap.png';
+  lightCanvas(sample(cols, rows).light, cols, rows).toBlob(b => {
+    if (b) download(b, name);
+    else toast('Could not encode the light map.', true);
+  }, 'image/png');
 });
 
 // ---------- Loading images ----------
+let loadId = 0;
+function releaseImage(src) {
+  if (src.startsWith('blob:')) URL.revokeObjectURL(src);
+}
 function loadImage(src, name) {
+  const id = ++loadId;
   const im = new Image();
   im.onload = () => {
-    img = im; model = null;
+    if (id !== loadId) return releaseImage(src);
+    if (img) releaseImage(img.src);
+    img = im; model = null; light = null;
     $('thumb').src = src; $('thumbName').textContent = `${name} · ${im.width}×${im.height} px`;
     $('thumbWrap').hidden = false; $('drop').hidden = true; $('empty').hidden = true;
     regen();
   };
-  im.onerror = () => toast('Could not read this image. Use JPG, PNG or WEBP.', true);
+  im.onerror = () => {
+    releaseImage(src);
+    if (id === loadId) toast('Could not read this image. Use JPG, PNG or WEBP.', true);
+  };
   im.src = src;
 }
 function loadFile(file) {
@@ -215,6 +259,11 @@ $('file').addEventListener('change', e => { loadFile(e.target.files[0]); e.targe
 document.querySelectorAll('[data-pick]').forEach(b => b.addEventListener('click', () => $('file').click()));
 $('drop').addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } });
 $('clearImg').addEventListener('click', () => {
+  loadId++;
+  clearTimeout(regenTimer);
+  $('loading').hidden = true;
+  if (img) releaseImage(img.src);
+  $('thumb').removeAttribute('src');
   img = null; model = null; light = null;
   if (mesh) { scene.remove(mesh); mesh.geometry.dispose(); mesh = null; }
   $('thumbWrap').hidden = true; $('drop').hidden = false; $('empty').hidden = false;
@@ -267,12 +316,30 @@ function paint(el) {
   $('o-' + el.id).textContent = SLIDERS[el.id](el.value);
   el.style.setProperty('--p', ((el.value - el.min) / (el.max - el.min) * 100) + '%');
 }
+function selectOption(button, on) {
+  button.classList.toggle('active', on);
+  button.setAttribute('role', 'radio');
+  button.setAttribute('aria-checked', on);
+  button.tabIndex = on ? 0 : -1;
+}
+for (const group of document.querySelectorAll('[role=radiogroup]')) {
+  const buttons = [...group.querySelectorAll('button')];
+  buttons.forEach(b => selectOption(b, b.classList.contains('active')));
+  group.addEventListener('keydown', e => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[e.key];
+    if (!step) return;
+    e.preventDefault();
+    const next = buttons[(buttons.indexOf(e.target) + step + buttons.length) % buttons.length];
+    next.click();
+    next.focus();
+  });
+}
 function syncUI() {
   for (const id in SLIDERS) { $(id).value = S[id]; paint($(id)); }
   for (const [id, key] of [['shape', 'shape'], ['quality', 'res']])
     $(id).querySelectorAll('button').forEach(b => {
       const on = b.dataset.val === String(S[key]);
-      b.classList.toggle('active', on); b.setAttribute('aria-checked', on);
+      selectOption(b, on);
     });
   $('invert').checked = S.invert; $('mirror').checked = S.mirror;
   $('curveField').hidden = S.shape !== 'curved';
@@ -289,7 +356,7 @@ for (const id in SLIDERS) {
     if (id === 'maxT' && S.maxT < S.minT + 0.2) { S.minT = Math.max(0.2, +(S.maxT - 0.2).toFixed(1)); $('minT').value = S.minT; paint($('minT')); }
     paint(el); scheduleRegen();
   });
-  el.addEventListener('dblclick', () => { S[id] = DEFAULTS[id]; syncUI(); scheduleRegen(); });
+  el.addEventListener('dblclick', () => { el.value = DEFAULTS[id]; el.dispatchEvent(new Event('input')); });
 }
 ['invert', 'mirror'].forEach(k => $(k).addEventListener('change', e => { S[k] = e.target.checked; scheduleRegen(); }));
 $('shape').addEventListener('click', e => {
@@ -305,7 +372,7 @@ $('resetAll').addEventListener('click', () => { Object.assign(S, DEFAULTS); sync
 $('viewModes').addEventListener('click', e => {
   const b = e.target.closest('button'); if (!b) return;
   view = b.dataset.mode;
-  $('viewModes').querySelectorAll('button').forEach(x => x.classList.toggle('active', x === b));
+  $('viewModes').querySelectorAll('button').forEach(x => selectOption(x, x === b));
   applyView();
   if (view === 'map') drawMap();
 });
